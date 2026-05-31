@@ -10,6 +10,7 @@ import (
 
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
+	daemonpkg "github.com/txn2/kubefwd/cmd/kubefwd/daemon"
 	"github.com/txn2/kubefwd/cmd/kubefwd/mcp"
 	"github.com/txn2/kubefwd/cmd/kubefwd/services"
 	"k8s.io/klog/v2"
@@ -30,6 +31,7 @@ The REST API (http://kubefwd.internal/) is auto-enabled in idle mode and allows
 adding/removing namespaces and services dynamically.
 
 Subcommands:
+  daemon        Run privileged helper for --use-daemon (sudo once)
   mcp           Start MCP server for AI assistant integration (no sudo needed)
   version       Show version information`
 var Version = "0.0.0"
@@ -93,13 +95,14 @@ func newRootCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "kubefwd",
 		Short: "Expose Kubernetes services for local development.",
-		Example: `  sudo kubefwd                      # Idle mode (API enabled, no namespaces)
-  sudo kubefwd --tui                # Idle mode with TUI
-  sudo kubefwd -n myapp             # Forward services from 'myapp' namespace
-  sudo kubefwd -n ns1 -n ns2        # Forward from multiple namespaces
-  sudo kubefwd -A                   # Forward from all namespaces
-  sudo kubefwd -n myapp -l app=web  # Filter by label selector
+		Example: `  kubefwd                           # Idle mode (API enabled, no namespaces)
+  kubefwd --tui                     # Idle mode with TUI
+  kubefwd -n myapp                  # Forward services from 'myapp' namespace
+  kubefwd -n ns1 -n ns2             # Forward from multiple namespaces
+  kubefwd -A                        # Forward from all namespaces
+  kubefwd -n myapp -l app=web       # Filter by label selector
   kubefwd mcp                       # Start MCP server for AI integration
+  kubefwd daemon                    # Privileged helper (use with --use-daemon)
   kubefwd version                   # Show version`,
 
 		Long: globalUsage,
@@ -122,7 +125,7 @@ func newRootCmd() *cobra.Command {
 	// Pass version to mcp package
 	mcp.Version = Version
 
-	cmd.AddCommand(versionCmd, services.Cmd, mcp.Cmd)
+	cmd.AddCommand(versionCmd, services.Cmd, mcp.Cmd, daemonpkg.Cmd)
 
 	return cmd
 }
@@ -164,7 +167,7 @@ func isMCPMode() bool {
 func isKnownSubcommand(arg string) bool {
 	knownCommands := map[string]bool{
 		"services": true, "svcs": true, "svc": true,
-		"version": true, "mcp": true,
+		"version": true, "mcp": true, "daemon": true,
 		"help": true, "completion": true, "__complete": true,
 	}
 	return knownCommands[arg]
@@ -178,7 +181,7 @@ func main() {
 	})
 
 	// If no subcommand provided, default to "svc" (services command)
-	// This enables `sudo -E kubefwd` to work directly as idle mode
+	// This enables `kubefwd` with no args to run as idle mode
 	args := os.Args[1:]
 	if len(args) == 0 || (len(args) > 0 && !isKnownSubcommand(args[0])) {
 		// No args, or first arg is a flag/unknown - prepend "svc"

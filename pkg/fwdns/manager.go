@@ -54,6 +54,7 @@ type NamespaceManager struct {
 	autoReconnect   bool
 	labelSelector   string
 	fieldSelector   string
+	pfctlEnabled    bool
 
 	// Kubernetes config
 	configGetter *fwdcfg.ConfigGetter
@@ -110,6 +111,7 @@ type ManagerConfig struct {
 	AutoReconnect   bool
 	LabelSelector   string
 	FieldSelector   string
+	PfctlEnabled    bool
 	GlobalStopCh    <-chan struct{}
 }
 
@@ -129,6 +131,7 @@ func NewManager(cfg ManagerConfig) *NamespaceManager {
 		autoReconnect:   cfg.AutoReconnect,
 		labelSelector:   cfg.LabelSelector,
 		fieldSelector:   cfg.FieldSelector,
+		pfctlEnabled:    cfg.PfctlEnabled,
 		configGetter:    fwdcfg.NewConfigGetter(),
 		clientSets:      make(map[string]kubernetes.Interface),
 		restClients:     make(map[string]*restclient.RESTClient),
@@ -521,6 +524,7 @@ func (m *NamespaceManager) CreateServiceFWD(ctx, namespace string, svc *v1.Servi
 		ResyncInterval:           m.resyncInterval,
 		RetryInterval:            m.retryInterval,
 		AutoReconnect:            m.autoReconnect,
+		PfctlEnabled:             m.pfctlEnabled,
 	}
 
 	return svcfwd, nil
@@ -718,6 +722,7 @@ func (w *NamespaceWatcher) addServiceHandler(obj interface{}) {
 		ResyncInterval:           w.manager.resyncInterval,
 		RetryInterval:            w.manager.retryInterval,
 		AutoReconnect:            w.manager.autoReconnect,
+		PfctlEnabled:             w.manager.pfctlEnabled,
 	}
 
 	// Add to registry

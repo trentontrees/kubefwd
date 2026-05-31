@@ -17,6 +17,7 @@ import (
 	"k8s.io/streaming/pkg/httpstream"
 
 	log "github.com/sirupsen/logrus"
+	"github.com/txn2/kubefwd/pkg/fwddaemon"
 	"github.com/txn2/kubefwd/pkg/fwdip"
 	"github.com/txn2/kubefwd/pkg/fwdmetrics"
 	"github.com/txn2/kubefwd/pkg/fwdnet"
@@ -276,6 +277,12 @@ type PortForwardOpts struct {
 	ContainerName string
 	LocalIP       net.IP
 	LocalPort     string
+	// ServicePort is the original service port pre-shift; empty when no shift applies.
+	// When set and != LocalPort, and PfctlEnabled is true, the daemon installs a pf
+	// rdr rule on darwin so traffic to LocalIP:ServicePort is redirected to LocalIP:LocalPort.
+	ServicePort  string
+	PfctlEnabled bool
+	rdrInstalled bool
 	// Timeout for the port-forwarding process
 	Timeout  int
 	HostFile *HostFileWithLock
@@ -363,7 +370,7 @@ func (pfo *PortForwardOpts) wrapWithMetricsDialer(dialer httpstream.Dialer) (htt
 		pfo.Context,
 		pfo.PodName,
 		localIPStr,
-		pfo.LocalPort,
+		pfo.DisplayLocalPort(),
 		pfo.PodPort,
 	)
 	pfMetrics.EnableHTTPSniffing(50)
@@ -371,6 +378,16 @@ func (pfo *PortForwardOpts) wrapWithMetricsDialer(dialer httpstream.Dialer) (htt
 	serviceKey := pfo.Service + "." + pfo.Namespace + "." + pfo.Context
 	fwdmetrics.GetRegistry().RegisterPortForward(serviceKey, pfMetrics)
 	return metricsDialer, pfMetrics
+}
+
+// DisplayLocalPort returns the port a user reaches the service on. When pfctl
+// is bridging a privileged service port to an ephemeral high listener port,
+// the listener port is an implementation detail; users hit ServicePort.
+func (pfo *PortForwardOpts) DisplayLocalPort() string {
+	if pfo.PfctlEnabled && pfo.ServicePort != "" {
+		return pfo.ServicePort
+	}
+	return pfo.LocalPort
 }
 
 // PortForward does the port-forward for a single pod.
@@ -418,12 +435,21 @@ func (pfo *PortForwardOpts) PortForward() error {
 		<-pfo.ManualStopChan
 		close(downstreamStopChannel)
 		pfo.removeHosts()
+		if pfo.rdrInstalled {
+			if fp, ferr := strconv.Atoi(pfo.ServicePort); ferr == nil {
+				if lp, lerr := strconv.Atoi(pfo.LocalPort); lerr == nil {
+					if err := fwddaemon.RemoveRdr(pfo.LocalIP, fp, pfo.LocalIP, lp); err != nil {
+						log.Debugf("pfctl rdr remove failed: %v", err)
+					}
+				}
+			}
+		}
 		pfo.removeInterfaceAlias()
 
 		// Unregister from metrics registry if TUI is enabled
 		if fwdtui.EventsEnabled() {
 			serviceKey := pfo.Service + "." + pfo.Namespace + "." + pfo.Context
-			fwdmetrics.GetRegistry().UnregisterPortForward(serviceKey, pfo.PodName, pfo.LocalPort)
+			fwdmetrics.GetRegistry().UnregisterPortForward(serviceKey, pfo.PodName, pfo.DisplayLocalPort())
 		}
 
 		close(pfStopChannel)
@@ -484,7 +510,7 @@ func (pfo *PortForwardOpts) PortForward() error {
 				pfo.PodName,
 				pfo.ServiceFwd.String(), // registryKey for reconnection lookup
 			)
-			event.LocalPort = pfo.LocalPort
+			event.LocalPort = pfo.DisplayLocalPort()
 			event.Status = "error"
 			event.Error = err
 			fwdtui.Emit(event)
@@ -505,10 +531,25 @@ func (pfo *PortForwardOpts) PortForward() error {
 			pfo.PodName,
 			pfo.ServiceFwd.String(), // registryKey for reconnection lookup
 		)
-		event.LocalPort = pfo.LocalPort
+		event.LocalPort = pfo.DisplayLocalPort()
 		event.Status = "active"
 		event.Hostnames = pfo.Hosts // Include hostnames now that AddHosts() has run
 		fwdtui.Emit(event)
+	}
+
+	// Install pf rdr redirect (darwin + --use-daemon) so callers can hit the
+	// original low service port; pf will rewrite it to the unprivileged listener.
+	if pfo.PfctlEnabled && pfo.ServicePort != "" && pfo.ServicePort != pfo.LocalPort && pfo.LocalIP != nil {
+		fp, ferr := strconv.Atoi(pfo.ServicePort)
+		lp, lerr := strconv.Atoi(pfo.LocalPort)
+		if ferr == nil && lerr == nil {
+			if err := fwddaemon.AddRdr(pfo.LocalIP, fp, pfo.LocalIP, lp); err != nil {
+				log.Warnf("pfctl rdr add %s:%d->:%d failed: %v (forward still works at shifted port)",
+					pfo.LocalIP, fp, lp, err)
+			} else {
+				pfo.rdrInstalled = true
+			}
+		}
 	}
 
 	// Reset reconnect backoff now that connection is successfully established.
@@ -530,7 +571,7 @@ func (pfo *PortForwardOpts) PortForward() error {
 				pfo.PodName,
 				pfo.ServiceFwd.String(), // registryKey for reconnection lookup
 			)
-			event.LocalPort = pfo.LocalPort
+			event.LocalPort = pfo.DisplayLocalPort()
 			event.Status = "error"
 			event.Error = err
 			fwdtui.Emit(event)
@@ -669,7 +710,7 @@ func (pfo *PortForwardOpts) AddHosts() error {
 	))
 
 	for i := 0; i < 10; i++ {
-		err = pfo.HostFile.Hosts.Save()
+		err = SaveHosts(pfo.HostFile.Hosts)
 		if err == nil {
 			break
 		}
@@ -716,7 +757,7 @@ func (pfo *PortForwardOpts) removeHosts() {
 
 	// fmt.Printf("Delete Host And Save !\r\n")
 	for i := 0; i < 10; i++ {
-		err = pfo.HostFile.Hosts.Save()
+		err = SaveHosts(pfo.HostFile.Hosts)
 		if err == nil {
 			break
 		}

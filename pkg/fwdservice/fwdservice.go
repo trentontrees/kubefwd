@@ -74,6 +74,14 @@ type ServiceFWD struct {
 	LastSyncedAt time.Time  // When was the set of pods last synced
 	PortMap      *[]PortMap // port map array.
 
+	// PfctlEnabled is true on darwin when the privileged daemon is in use.
+	// When set, the unprivileged listener binds an ephemeral high port for any
+	// service port < 1024, and the daemon installs a pf rdr rule that redirects
+	// the original service port on the loopback alias to that listener port.
+	// On other platforms or when the daemon isn't in use, this stays false and
+	// the listener binds the service port directly (which requires root for low ports).
+	PfctlEnabled bool
+
 	// Use debouncer for listing pods so we don't hammer the k8s when a bunch of changes happen at once
 	SyncDebouncer func(f func())
 
@@ -243,7 +251,7 @@ func (svcFwd *ServiceFWD) StopAllPortForwards() {
 				pfo.PodName,
 				svcFwd.String(),
 			)
-			event.LocalPort = pfo.LocalPort
+			event.LocalPort = pfo.DisplayLocalPort()
 			fwdtui.Emit(event)
 		}
 	}
@@ -530,6 +538,7 @@ func (svcFwd *ServiceFWD) LoopPodsToForward(pods []v1.Pod, includePodNameInHost 
 			}
 
 			podPort = port.TargetPort.String()
+			origServicePort := port.Port
 			localPort := svcFwd.getPortMap(port.Port)
 			p, err := strconv.ParseInt(localPort, 10, 32)
 			if err != nil {
@@ -569,7 +578,7 @@ func (svcFwd *ServiceFWD) LoopPodsToForward(pods []v1.Pod, includePodNameInHost 
 			log.Printf("Port-Forward: %16s %s:%d to pod %s:%s\n",
 				localIP.String(),
 				serviceHostName,
-				port.Port,
+				origServicePort,
 				pod.Name,
 				podPort,
 			)
@@ -588,6 +597,8 @@ func (svcFwd *ServiceFWD) LoopPodsToForward(pods []v1.Pod, includePodNameInHost 
 				ContainerName: containerName,
 				LocalIP:       localIP,
 				LocalPort:     localPort,
+				ServicePort:   strconv.Itoa(int(origServicePort)),
+				PfctlEnabled:  svcFwd.PfctlEnabled,
 				HostFile:      svcFwd.Hostfile,
 				ClusterN:      svcFwd.ClusterN,
 				NamespaceN:    svcFwd.NamespaceN,
@@ -625,7 +636,7 @@ func (svcFwd *ServiceFWD) LoopPodsToForward(pods []v1.Pod, includePodNameInHost 
 						pfo.PodName,
 						svcFwd.String(),
 					)
-					event.LocalPort = pfo.LocalPort
+					event.LocalPort = pfo.DisplayLocalPort()
 					fwdtui.Emit(event)
 				}
 
@@ -684,7 +695,7 @@ func (svcFwd *ServiceFWD) AddServicePod(pfo *fwdport.PortForwardOpts) bool {
 			svcFwd.String(), // registryKey for reconnection lookup
 		)
 		event.LocalIP = pfo.LocalIP.String()
-		event.LocalPort = pfo.LocalPort
+		event.LocalPort = pfo.DisplayLocalPort()
 		event.PodPort = pfo.PodPort
 		event.ContainerName = pfo.ContainerName
 		event.Hostnames = pfo.Hosts
@@ -734,7 +745,7 @@ func (svcFwd *ServiceFWD) RemoveServicePod(servicePodName string) {
 				pod.PodName,
 				svcFwd.String(), // registryKey for reconnection lookup
 			)
-			event.LocalPort = pod.LocalPort
+			event.LocalPort = pod.DisplayLocalPort()
 			fwdtui.Emit(event)
 		}
 	}
@@ -769,16 +780,22 @@ func findContainerForPort(port int32, containers []v1.Container) string {
 	return ""
 }
 
-// port exist port map return
+// getPortMap returns the local listener port for a given service port.
+// Explicit -m mappings win. Otherwise, when pfctl is bridging (darwin + daemon)
+// and the service port is privileged, pick an ephemeral high port so the
+// unprivileged client can bind it; pf will redirect the original service port
+// to this listener port. Otherwise return the service port unchanged.
 func (svcFwd *ServiceFWD) getPortMap(port int32) string {
 	p := strconv.Itoa(int(port))
 	if svcFwd.PortMap != nil {
 		for _, portMapInfo := range *svcFwd.PortMap {
 			if p == portMapInfo.SourcePort {
-				// use map port
 				return portMapInfo.TargetPort
 			}
 		}
+	}
+	if svcFwd.PfctlEnabled && port > 0 && port < 1024 {
+		return strconv.Itoa(int(port) + 10000)
 	}
 	return p
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 
 	"github.com/txn2/kubefwd/pkg/fwdip"
+	"github.com/txn2/kubefwd/pkg/fwdport"
 	"github.com/txn2/txeh"
 )
 
@@ -59,7 +60,7 @@ func RemoveAllocatedHosts() error {
 	}
 
 	hosts.RemoveHosts(hostnames)
-	return hosts.Save()
+	return fwdport.SaveHosts(hosts)
 }
 
 func isKubefwdIP(ipStr string) bool {
@@ -102,5 +103,5 @@ func PurgeStaleIps(hostFile *txeh.Hosts) (int, error) {
 	}
 
 	hostFile.RemoveHosts(hostsToRemove)
-	return len(hostsToRemove), hostFile.Save()
+	return len(hostsToRemove), fwdport.SaveHosts(hostFile)
 }

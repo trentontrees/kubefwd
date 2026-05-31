@@ -15,8 +15,10 @@ import (
 	"github.com/txn2/kubefwd/pkg/fwdapi"
 	"github.com/txn2/kubefwd/pkg/fwdapi/types"
 	"github.com/txn2/kubefwd/pkg/fwdcfg"
+	"github.com/txn2/kubefwd/pkg/fwddaemon"
 	"github.com/txn2/kubefwd/pkg/fwdhost"
 	"github.com/txn2/kubefwd/pkg/fwdmetrics"
+	"github.com/txn2/kubefwd/pkg/fwdnet"
 	"github.com/txn2/kubefwd/pkg/fwdns"
 	"github.com/txn2/kubefwd/pkg/fwdport"
 	"github.com/txn2/kubefwd/pkg/fwdsvcregistry"
@@ -57,6 +59,9 @@ var tuiMode bool
 var apiMode bool
 var autoReconnect bool
 var themeOverride string
+var useDaemon bool
+var daemonSocket string
+var noPfctl bool
 
 // Version is set by the main package
 var Version string
@@ -97,6 +102,9 @@ func init() {
 	Cmd.Flags().BoolVar(&apiMode, "api", false, "Enable REST API server on http://kubefwd.internal/api for automation and monitoring")
 	Cmd.Flags().BoolVarP(&autoReconnect, "auto-reconnect", "a", false, "Automatically reconnect when port forwards are lost (exponential backoff: 1s to 5min). Defaults to true in TUI/API mode.")
 	Cmd.Flags().StringVar(&themeOverride, "theme", "", "Color theme for TUI: 'light' or 'dark' (auto-detected if not set, env: KUBEFWD_THEME)")
+	Cmd.Flags().BoolVar(&useDaemon, "use-daemon", false, "Use a root kubefwd daemon for loopback aliases and hosts writes (start with: sudo kubefwd daemon)")
+	Cmd.Flags().StringVar(&daemonSocket, "daemon-socket", "/var/run/kubefwd.sock", "Unix socket path for the privileged kubefwd daemon")
+	Cmd.Flags().BoolVar(&noPfctl, "no-pfctl", false, "On darwin with --use-daemon, disable the automatic pfctl rdr bridge that redirects low service ports to their shifted local ports.")
 }
 
 var Cmd = &cobra.Command{
@@ -114,13 +122,13 @@ Idle Mode:
   - Dynamic environments where namespaces are not known at startup
 
   In idle mode, auto-reconnect (-a) is also enabled by default.`,
-	Example: "  sudo kubefwd                          # Idle mode with API\n" +
-		"  sudo kubefwd --tui                    # Idle mode with TUI\n" +
-		"  sudo kubefwd -n the-project           # Forward from namespace\n" +
-		"  sudo kubefwd -n the-project --tui     # With TUI\n" +
-		"  sudo kubefwd -n the-project -l app=api\n" +
-		"  sudo kubefwd -n default -n other-ns   # Multiple namespaces\n" +
-		"  sudo kubefwd --all-namespaces         # All namespaces",
+	Example: "  kubefwd                               # Idle mode with API\n" +
+		"  kubefwd --tui                         # Idle mode with TUI\n" +
+		"  kubefwd -n the-project                # Forward from namespace\n" +
+		"  kubefwd -n the-project --tui          # With TUI\n" +
+		"  kubefwd -n the-project -l app=api\n" +
+		"  kubefwd -n default -n other-ns        # Multiple namespaces\n" +
+		"  kubefwd --all-namespaces              # All namespaces",
 	Run: runCmd,
 }
 
@@ -175,28 +183,23 @@ func checkConnection(clientSet kubernetes.Interface, namespaces []string) error 
 	return nil
 }
 
-// validateEnvironment checks root privileges and hosts file
+// validateEnvironment checks the hosts file path and warns when not running with
+// elevated privileges. kubefwd may still be useful (e.g. writable --hosts-path,
+// high ports only); operations that need root fail later with a clear OS error.
 func validateEnvironment() bool {
 	hasRoot, err := utils.CheckRoot()
-	if !hasRoot {
-		log.Errorf(`
-This program requires superuser privileges to run. These
-privileges are required to add IP address aliases to your
-loopback interface. Superuser privileges are also needed
-to listen on low port numbers for these IP addresses.
-
-Try:
- - sudo -E kubefwd services (Unix)
- - Running a shell with administrator rights (Windows)
-
-`)
-		if err != nil {
-			log.Fatalf("Root check failure: %s", err.Error())
+	switch {
+	case useDaemon:
+		if runtime.GOOS == "windows" {
+			log.Fatal("--use-daemon is not supported on Windows")
 		}
-		return false
+	case err != nil:
+		log.Warnf("Could not determine superuser privileges (%v). If configuring loopback aliases or the hosts file fails, try sudo -E kubefwd (Unix) or Administrator (Windows).", err)
+	case !hasRoot:
+		log.Warn("Not running as superuser: adding loopback IP aliases, updating the hosts file, or binding ports below 1024 may fail. Use sudo -E kubefwd (Unix) or run as Administrator (Windows) if you see permission errors.")
 	}
 
-	if _, err = os.Stat(hostsPath); err != nil {
+	if _, err := os.Stat(hostsPath); err != nil {
 		log.Fatalf("Hosts path does not exist: %s", hostsPath)
 	}
 	return true
@@ -568,6 +571,7 @@ func performShutdown(nsManager *fwdns.NamespaceManager, tuiManager *fwdtui.Manag
 
 // createNamespaceManager creates and configures the namespace manager
 func createNamespaceManager(hostFileWithLock *fwdport.HostFileWithLock, cfgFilePath string, listOptions metav1.ListOptions, stopListenCh chan struct{}) *fwdns.NamespaceManager {
+	pfctlEnabled := useDaemon && !noPfctl && runtime.GOOS == "darwin"
 	return fwdns.NewManager(fwdns.ManagerConfig{
 		HostFile:        hostFileWithLock,
 		ConfigPath:      cfgFilePath,
@@ -581,6 +585,7 @@ func createNamespaceManager(hostFileWithLock *fwdport.HostFileWithLock, cfgFileP
 		AutoReconnect:   autoReconnect,
 		LabelSelector:   listOptions.LabelSelector,
 		FieldSelector:   listOptions.FieldSelector,
+		PfctlEnabled:    pfctlEnabled,
 		GlobalStopCh:    stopListenCh,
 	})
 }
@@ -651,6 +656,27 @@ func runCmd(cmd *cobra.Command, _ []string) {
 		return
 	}
 
+	if useDaemon {
+		if err := fwddaemon.Start(daemonSocket); err != nil {
+			log.Fatalf("Could not connect to kubefwd daemon at %s: %v\nStart the helper with: sudo kubefwd daemon --socket %s", daemonSocket, err, daemonSocket)
+		}
+		fwdnet.SetManager(fwdnet.NewDaemonInterfaceManager())
+		fwdport.SetHostsSaver(fwddaemon.HostsSaver)
+		defer func() {
+			fwdport.SetHostsSaver(nil)
+			fwdnet.ResetManager()
+			fwddaemon.Stop()
+		}()
+		log.Infof("Using privileged daemon at %s (loopback aliases and hosts writes)", daemonSocket)
+		if runtime.GOOS == "darwin" && !noPfctl {
+			log.Infof("--use-daemon: low service ports transparently bridged via pfctl (you reach services at their real port)")
+		} else if runtime.GOOS == "darwin" && noPfctl {
+			log.Warn("--use-daemon --no-pfctl: services with ports < 1024 will fail to bind because the unprivileged client cannot bind privileged ports")
+		} else {
+			log.Warn("--use-daemon on linux: services with ports < 1024 will fail to bind (no pfctl bridge); use --mapping to remap them or run kubefwd as root")
+		}
+	}
+
 	configureTheme()
 
 	idleMode := detectAndConfigureIdleMode(cmd)
@@ -672,7 +698,8 @@ func runCmd(cmd *cobra.Command, _ []string) {
 	configGetter := fwdcfg.NewConfigGetter()
 	rawConfig, err := configGetter.GetClientConfig(cfgFilePath)
 	if err != nil {
-		log.Fatalf("Error in get rawConfig: %s\n", err.Error())
+		log.Errorf("Error in get rawConfig: %s\n", err.Error())
+		return
 	}
 
 	listOptions := setupListOptions(cmd)
@@ -704,7 +731,8 @@ func runCmd(cmd *cobra.Command, _ []string) {
 	hostFileWithLock := &fwdport.HostFileWithLock{Hosts: hostFile}
 	if fwdapi.IsEnabled() {
 		if err := fwdapi.SetupAPINetwork(hostFileWithLock); err != nil {
-			log.Fatalf("Failed to setup API network: %s", err)
+			log.Errorf("Failed to setup API network: %s", err)
+			return
 		}
 	}
 
